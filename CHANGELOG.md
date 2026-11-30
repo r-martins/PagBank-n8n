@@ -2,6 +2,20 @@
 
 All notable changes to this project will be documented in this file.
 
+## [5.2.1] - 2026-11-30
+
+### Fixed
+
+- **n8n community review** — `pagBankConnectRequest` no longer re-throws caught errors: only the network call is inside `try/catch` and HTTP failures (status ≥ 400) are handled after it (`require-node-api-error`)
+- Two `catch` blocks that only held `/* ignore */` now explain why and fall back explicitly (`[unserializable]` in the error description)
+
+### Security
+
+- **Sanitized error details** — error descriptions, `details` and Continue On Fail output no longer carry credentials or card data: the Connect Key (literal and `CON…`-shaped), `Bearer`/`Basic` values, token/password/card keys (`gateway_token`, `authorization`, `card_number`, `cvv`, `security_code`, `encrypted`, …) and valid card numbers are redacted. Street `number` and other customer fields are kept
+- **No `debug` in successful output** — the PB `debug` envelope (`X-PB-Debug`) is only used to explain errors and is no longer returned on success
+
+---
+
 ## [5.2.0] - 2026-11-26
 
 ### Added
