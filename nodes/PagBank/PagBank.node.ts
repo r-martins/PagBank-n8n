@@ -3,7 +3,6 @@ import {
 	INodeExecutionData,
 	INodeType,
 	INodeTypeDescription,
-	NodeApiError,
 	NodeConnectionTypes,
 	NodeOperationError,
 	UserError,
@@ -18,6 +17,13 @@ import {
 	parseOrderItems,
 	applyNotificationUrl,
 	assertCustomerTaxId,
+	formatContinueOnFailJson,
+	buildPagBankNodeError,
+	buildCustomerAddressPayload,
+	defaultItemReferenceId,
+	normalizeExpirationDate,
+	sanitizeDebugData,
+	stripDebugFromOutput,
 } from './PagBankUtils';
 import {
 	assertNoSplitForVindi,
@@ -44,13 +50,31 @@ function buildOrderSplitsPayload(
 	if (!receiverRows || !Array.isArray(receiverRows) || receiverRows.length === 0) {
 		return undefined;
 	}
-	if (receiverRows.length < 2) {
-		throw new UserError('Payment split requires at least 2 receivers. Add another receiver or remove split receivers.');
+
+	// Ignore blank UI rows (n8n fixedCollection often leaves an empty entry).
+	const filledRows = receiverRows.filter((row) => {
+		const accountId = (row?.accountId || '').toString().trim();
+		const amountRaw = row?.amountValue;
+		const hasAmount =
+			amountRaw !== undefined &&
+			amountRaw !== null &&
+			String(amountRaw).trim() !== '' &&
+			Number(amountRaw) !== 0;
+		return accountId !== '' || hasAmount;
+	});
+
+	if (filledRows.length === 0) {
+		return undefined;
+	}
+	if (filledRows.length < 2) {
+		throw new UserError(
+			'Payment split requires at least 2 receivers. Add another receiver or clear Split Receivers.',
+		);
 	}
 
 	const receivers: any[] = [];
 
-	for (const row of receiverRows) {
+	for (const row of filledRows) {
 		const accountId = (row.accountId || '').toString().trim();
 		if (!accountId) {
 			throw new UserError('Each split receiver must have an Account ID.');
@@ -227,7 +251,7 @@ async function resolveSplitDetailsRoute(
 		return { mode: 'internalUnauth', url: sandboxPublicUrl };
 	}
 
-	const credentials = await this.getCredentials('pagBankConnect');
+	const credentials = await this.getCredentials('pagBankConnectApi');
 	if (!credentials) {
 		throw new NodeOperationError(this.getNode(), 'PagBank credentials not found');
 	}
@@ -270,14 +294,107 @@ async function resolveChargeIdFromOrder(
 	return chargeId;
 }
 
+/**
+ * Card orders may return HTTP 201 with charges[0].status DECLINED (gateway refuse).
+ * Surface that as a node error with payment_response details instead of silent success.
+ */
+function assertCreditCardNotDeclined(this: IExecuteFunctions, response: any): void {
+	const charge = Array.isArray(response?.charges) ? response.charges[0] : undefined;
+	const chargeStatus = String(charge?.status || response?.status || '')
+		.trim()
+		.toUpperCase();
+	const paymentResponse = charge?.payment_response || {};
+	const code = String(paymentResponse?.code || '');
+	const isDeclined =
+		chargeStatus === 'DECLINED' ||
+		code === '20001' ||
+		(chargeStatus === 'CANCELED' && code === '20001');
+
+	if (!isDeclined) {
+		return;
+	}
+
+	const raw = paymentResponse?.raw_data || {};
+	const gatewayMessage =
+		(typeof raw.gateway_message === 'string' && raw.gateway_message.trim()) ||
+		(typeof paymentResponse.message === 'string' && paymentResponse.message.trim()) ||
+		'Card payment declined';
+
+	const descParts: string[] = [];
+	if (code) descParts.push(`code: ${code}`);
+	if (paymentResponse.reference) descParts.push(`reference: ${paymentResponse.reference}`);
+	if (paymentResponse.tid) descParts.push(`tid: ${paymentResponse.tid}`);
+	if (raw.authorization_code) descParts.push(`auth: ${raw.authorization_code}`);
+	if (raw.nsu) descParts.push(`nsu: ${raw.nsu}`);
+	if (response?.id) descParts.push(`order: ${response.id}`);
+	if (charge?.id) descParts.push(`charge: ${charge.id}`);
+
+	const debugUpstream = response?.debug?.upstream;
+	if (debugUpstream && typeof debugUpstream === 'object') {
+		let compact: string | undefined;
+		try {
+			compact = JSON.stringify(sanitizeDebugData(debugUpstream));
+		} catch {
+			// The debug echo is optional context. If it cannot be serialized we say so explicitly
+			// instead of dropping it silently; the decline message and codes above are unaffected.
+			descParts.push('debug.upstream: [unserializable]');
+		}
+		if (compact && compact !== '{}') {
+			descParts.push(
+				`debug.upstream: ${compact.length > 280 ? `${compact.slice(0, 280)}…` : compact}`,
+			);
+		}
+	}
+
+	throw buildPagBankNodeError(
+		this.getNode(),
+		gatewayMessage,
+		descParts.filter(Boolean).join(' | ') || 'Gateway declined the card charge',
+		{
+			apiError: {
+				error: 'GATEWAY_DECLINED',
+				message: gatewayMessage,
+				partner: response?.partner,
+				payment_response: paymentResponse,
+				order_id: response?.id,
+				charge_id: charge?.id,
+				status: chargeStatus,
+				debug: response?.debug,
+			},
+		},
+	);
+}
+
+/**
+ * Adds customer.address only when the user filled the optional Customer Address collection.
+ * Empty collection = no address key in the body (no placeholders are created by the node).
+ */
+function applyCustomerAddress(this: IExecuteFunctions, body: any, itemIndex: number): void {
+	const raw = this.getNodeParameter('customerAddress', itemIndex, {}) as {
+		address?: Record<string, unknown>;
+	};
+	let address: Record<string, string> | undefined;
+	try {
+		address = buildCustomerAddressPayload(raw.address);
+	} catch (e: any) {
+		throw new NodeOperationError(this.getNode(), e.message);
+	}
+	if (!address) {
+		return;
+	}
+	body.customer = body.customer ?? {};
+	body.customer.address = address;
+}
+
 export class PagBank implements INodeType {
 	description: INodeTypeDescription = {
 		displayName: 'PB Integrações (Former PagBank Connect)',
 		name: 'pagBank',
 		icon: { light: 'file:pagbank.svg', dark: 'file:pagbank.dark.svg' },
 		group: ['transform'],
-		version: 1,
-		subtitle: '={{$parameter["resource"] + ": " + $parameter["operation"]}}',
+		version: [1, 2],
+		defaultVersion: 2,
+		subtitle: '={{$parameter["operation"]}}',
 		description:
 			'PagBank and Vindi payments via PB Integrações (Connect Key CON… or CONVD…)',
 		defaults: {
@@ -288,7 +405,7 @@ export class PagBank implements INodeType {
 		usableAsTool: true,
 		credentials: [
 			{
-				name: 'pagBankConnect',
+				name: 'pagBankConnectApi',
 				required: true,
 				testedBy: 'pagBankConnectApiTest',
 			},
@@ -299,15 +416,12 @@ export class PagBank implements INodeType {
 				name: 'resource',
 				type: 'options',
 				noDataExpression: true,
+				displayOptions: {
+					show: {
+						'@version': [2],
+					},
+				},
 				options: [
-					{
-						name: 'Payment Link',
-						value: 'paymentLink',
-					},
-					{
-						name: 'Order',
-						value: 'order',
-					},
 					{
 						name: 'Charge',
 						value: 'charge',
@@ -317,12 +431,21 @@ export class PagBank implements INodeType {
 						value: 'connectKey',
 					},
 					{
+						name: 'Order',
+						value: 'order',
+					},
+					{
+						name: 'Payment Link',
+						value: 'paymentLink',
+					},
+					{
 						name: 'Split',
 						value: 'split',
 					},
 				],
 				default: 'paymentLink',
 			},
+			// Version 1: flat Operation list (pre-resource layout — keeps 2.x / 5.0.x workflows working)
 			{
 				displayName: 'Operation',
 				name: 'operation',
@@ -330,15 +453,59 @@ export class PagBank implements INodeType {
 				noDataExpression: true,
 				displayOptions: {
 					show: {
-						resource: ['paymentLink'],
+						'@version': [1],
 					},
 				},
 				options: [
 					{
-						name: 'Create',
+						name: 'Create Credit Card Charge',
+						value: 'createCreditCardCharge',
+						description: 'Create a direct credit card charge',
+						action: 'Create credit card charge',
+					},
+					{
+						name: 'Create Payment Link',
 						value: 'createPaymentLink',
 						description: 'Create a payment link',
 						action: 'Create payment link',
+					},
+					{
+						name: 'Create PIX Order',
+						value: 'createPixOrder',
+						description: 'Create an order with PIX payment',
+						action: 'Create PIX order',
+					},
+					{
+						name: 'Get Connect Key',
+						value: 'validateConnectKey',
+						description: 'Retrieve Connect Key information',
+						action: 'Get connect key',
+					},
+					{
+						name: 'Get Order Status',
+						value: 'getOrderStatus',
+						description: 'Retrieve the status of an order',
+						action: 'Get order status',
+					},
+					{
+						name: 'Get Split Details',
+						value: 'getSplitDetails',
+						description:
+							'Sandbox Connect key → public GET on internal.sandbox.api.pagseguro.com; production key → Connect API. Full sandbox SPLIT URL also works.',
+						action: 'Get split details',
+					},
+					{
+						name: 'Refund / Cancel Charge',
+						value: 'refundCharge',
+						description:
+							'Full or partial refund (PagBank CHAR_… / ORDE_… or Vindi pb_ord_… / charge ID). Optional amount in cents for partial.',
+						action: 'Refund or cancel charge',
+					},
+					{
+						name: 'Release Split Custody',
+						value: 'releaseSplitCustody',
+						description: 'Release custody for one or more receivers before the scheduled date',
+						action: 'Release split custody',
 					},
 				],
 				default: 'createPaymentLink',
@@ -350,6 +517,34 @@ export class PagBank implements INodeType {
 				noDataExpression: true,
 				displayOptions: {
 					show: {
+						'@version': [2],
+						resource: ['paymentLink'],
+					},
+				},
+				options: [
+					{
+						name: 'Create',
+						value: 'createPaymentLink',
+						description: 'Create a payment link',
+						action: 'Create payment link',
+					},
+					{
+						name: 'Get',
+						value: 'getPaymentLink',
+						description: 'Retrieve a payment link (hosted checkout) by ID — Vindi keys',
+						action: 'Get payment link',
+					},
+				],
+				default: 'createPaymentLink',
+			},
+			{
+				displayName: 'Operation',
+				name: 'operation',
+				type: 'options',
+				noDataExpression: true,
+				displayOptions: {
+					show: {
+						'@version': [2],
 						resource: ['order'],
 					},
 				},
@@ -382,6 +577,7 @@ export class PagBank implements INodeType {
 				noDataExpression: true,
 				displayOptions: {
 					show: {
+						'@version': [2],
 						resource: ['charge'],
 					},
 				},
@@ -390,7 +586,7 @@ export class PagBank implements INodeType {
 						name: 'Refund / Cancel',
 						value: 'refundCharge',
 						description:
-							'Full or partial refund (PagBank CHAR_… / ORDE_… or Vindi pb_ord_… / charge id). Optional amount in cents for partial.',
+							'Full or partial refund (PagBank CHAR_… / ORDE_… or Vindi pb_ord_… / charge ID). Optional amount in cents for partial.',
 						action: 'Refund or cancel charge',
 					},
 				],
@@ -403,6 +599,7 @@ export class PagBank implements INodeType {
 				noDataExpression: true,
 				displayOptions: {
 					show: {
+						'@version': [2],
 						resource: ['connectKey'],
 					},
 				},
@@ -411,7 +608,7 @@ export class PagBank implements INodeType {
 						name: 'Get Info',
 						value: 'validateConnectKey',
 						description: 'Retrieve Connect Key information',
-						action: 'Get Connect Key',
+						action: 'Get connect key',
 					},
 				],
 				default: 'validateConnectKey',
@@ -423,6 +620,7 @@ export class PagBank implements INodeType {
 				noDataExpression: true,
 				displayOptions: {
 					show: {
+						'@version': [2],
 						resource: ['split'],
 					},
 				},
@@ -431,7 +629,7 @@ export class PagBank implements INodeType {
 						name: 'Get Details',
 						value: 'getSplitDetails',
 						description:
-							'Sandbox Connect key → public GET on internal.sandbox.api.pagseguro.com; production key → Connect API. Full sandbox SPLIT URL also works',
+							'Sandbox Connect key → public GET on internal.sandbox.api.pagseguro.com; production key → Connect API. Full sandbox SPLIT URL also works.',
 						action: 'Get split details',
 					},
 					{
@@ -453,7 +651,6 @@ export class PagBank implements INodeType {
 				description: 'Full customer name',
 				displayOptions: {
 					show: {
-						resource: ['order'],
 						operation: ['createPixOrder', 'createCreditCardCharge'],
 					},
 				},
@@ -467,7 +664,6 @@ export class PagBank implements INodeType {
 				description: 'Full customer name (optional for payment links)',
 				displayOptions: {
 					show: {
-						resource: ['paymentLink'],
 						operation: ['createPaymentLink'],
 					},
 				},
@@ -479,10 +675,8 @@ export class PagBank implements INodeType {
 				default: '',
 				required: true,
 				placeholder: 'e.g. john@example.com',
-				description: 'Customer email',
 				displayOptions: {
 					show: {
-						resource: ['order'],
 						operation: ['createPixOrder', 'createCreditCardCharge'],
 					},
 				},
@@ -496,7 +690,6 @@ export class PagBank implements INodeType {
 				description: 'Customer email (optional for payment links)',
 				displayOptions: {
 					show: {
-						resource: ['paymentLink'],
 						operation: ['createPaymentLink'],
 					},
 				},
@@ -512,7 +705,6 @@ export class PagBank implements INodeType {
 					'Customer CPF (11 digits) or CNPJ (14 alphanumeric characters; punctuation is stripped)',
 				displayOptions: {
 					show: {
-						resource: ['order'],
 						operation: ['createPixOrder', 'createCreditCardCharge'],
 					},
 				},
@@ -524,13 +716,88 @@ export class PagBank implements INodeType {
 				default: '',
 				placeholder: 'e.g. 39053344705 or 12.ABC.345/01DE-35',
 				description:
-					'Customer CPF (11 digits) or CNPJ (14 alphanumeric; punctuation stripped). Optional for payment links',
+					'Customer CPF (11 digits) or CNPJ (14 alphanumeric; punctuation stripped). Optional for payment links.',
 				displayOptions: {
 					show: {
-						resource: ['paymentLink'],
 						operation: ['createPaymentLink'],
 					},
 				},
+			},
+			{
+				displayName: 'Customer Address (Optional)',
+				name: 'customerAddress',
+				type: 'fixedCollection',
+				placeholder: 'Add Address',
+				default: {},
+				description:
+					'Billing address (customer.address), sent to the gateway for antifraud. Click Add Address to fill every field at once. Leave it out to send no address. This is not the shipping address.',
+				typeOptions: {
+					multipleValues: false,
+				},
+				displayOptions: {
+					show: {
+						operation: ['createPaymentLink', 'createPixOrder', 'createCreditCardCharge'],
+					},
+				},
+				options: [
+					{
+						displayName: 'Address',
+						name: 'address',
+						values: [
+							{
+								displayName: 'Street',
+								name: 'street',
+								type: 'string',
+								default: '',
+								placeholder: 'e.g. Avenida Brigadeiro Faria Lima',
+							},
+							{
+								displayName: 'Number',
+								name: 'number',
+								type: 'string',
+								default: '',
+								placeholder: 'e.g. 1384',
+							},
+							{
+								displayName: 'Complement',
+								name: 'complement',
+								type: 'string',
+								default: '',
+								placeholder: 'e.g. cj 12',
+							},
+							{
+								displayName: 'Neighborhood',
+								name: 'locality',
+								type: 'string',
+								default: '',
+								placeholder: 'e.g. Pinheiros',
+							},
+							{
+								displayName: 'City',
+								name: 'city',
+								type: 'string',
+								default: '',
+								placeholder: 'e.g. São Paulo',
+							},
+							{
+								displayName: 'State (UF)',
+								name: 'regionCode',
+								type: 'string',
+								default: '',
+								placeholder: 'e.g. SP',
+								description: '2-letter state code',
+							},
+							{
+								displayName: 'Postal Code (CEP)',
+								name: 'postalCode',
+								type: 'string',
+								default: '',
+								placeholder: 'e.g. 01452002',
+								description: '8 digits; punctuation is stripped',
+							},
+						],
+					},
+				],
 			},
 			{
 				displayName: 'Order Items',
@@ -544,7 +811,6 @@ export class PagBank implements INodeType {
 				},
 				displayOptions: {
 					show: {
-						resource: ['order', 'paymentLink'],
 						operation: ['createPaymentLink', 'createPixOrder', 'createCreditCardCharge'],
 					},
 				},
@@ -579,7 +845,7 @@ export class PagBank implements INodeType {
 								description: 'Item quantity',
 							},
 							{
-								displayName: 'Amount (in cents)',
+								displayName: 'Amount (In Cents)',
 								name: 'unit_amount',
 								type: 'number',
 								default: 0,
@@ -591,44 +857,42 @@ export class PagBank implements INodeType {
 				],
 			},
 			{
-				displayName: 'Split Method (optional)',
+				displayName: 'Split Method (Optional)',
 				name: 'splitMethod',
 				type: 'options',
 				noDataExpression: true,
 				options: [
 					{
-						name: 'Fixed Amount (order total in cents, split across receivers)',
+						name: 'Fixed Amount (Order Total In Cents, Split Across Receivers)',
 						value: 'FIXED',
 					},
 					{
-						name: 'Percentage (each receiver gets a %; must sum to 100)',
+						name: 'Percentage (Each Receiver Gets A %; Must Sum To 100)',
 						value: 'PERCENTAGE',
 					},
 				],
 				default: 'FIXED',
 				description:
-					'How to divide the payment between receivers. FIXED uses amounts in cents; PERCENTAGE uses integer percent per receiver.',
+					'How to divide the payment between receivers. FIXED uses amounts in cents; PERCENTAGE uses integer percent per receiver. Payment split is currently PagBank-only (CON…); Vindi (CONVD…) keys will reject split.',
 				displayOptions: {
 					show: {
-						resource: ['order'],
 						operation: ['createPixOrder', 'createCreditCardCharge'],
 					},
 				},
 			},
 			{
-				displayName: 'Split Receivers (optional)',
+				displayName: 'Split Receivers (Optional)',
 				name: 'splitReceivers',
 				type: 'fixedCollection',
 				default: {},
 				placeholder: 'Add Receiver',
 				description:
-					'Optional. Add 2+ receivers to split the payment (PagBank account IDs). Same pattern as Order Items. Ignored if empty.',
+					'Optional. Add 2+ receivers to split the payment. Leave empty if not splitting. Currently PagBank-only (CON…); ignored/rejected for Vindi (CONVD…).',
 				typeOptions: {
 					multipleValues: true,
 				},
 				displayOptions: {
 					show: {
-						resource: ['order'],
 						operation: ['createPixOrder', 'createCreditCardCharge'],
 					},
 				},
@@ -638,22 +902,55 @@ export class PagBank implements INodeType {
 						name: 'splitReceiverProperties',
 						values: [
 							{
-								displayName: 'Account ID',
+								displayName: 'Account / Affiliate ID',
 								name: 'accountId',
 								type: 'string',
 								default: '',
-								required: true,
-								placeholder: 'e.g. ACCO_XXXX-XXXX-...',
-								description: 'PagBank account ID of the receiver',
+								placeholder: 'e.g. ACCO_… (PagBank) or affiliate ID (Vindi)',
+								description:
+									'Receiver ID: PagBank account ID (ACCO_…) or Vindi affiliate ID, depending on the Connect Key partner. Required only when adding a receiver; leave Split Receivers empty if you are not splitting.',
 							},
 							{
 								displayName: 'Amount or Percentage',
 								name: 'amountValue',
 								type: 'number',
 								default: 0,
-								required: true,
 								description:
 									'For FIXED: value in cents (must sum to order total). For PERCENTAGE: integer percent (must sum to 100).',
+							},
+							{
+								displayName: 'Chargeback %',
+								name: 'chargebackPercentage',
+								type: 'string',
+								default: '',
+								placeholder: 'e.g. 0 or 100',
+								description:
+									'Optional. 0–100 per receiver (chargeback allocation). Leave empty to omit. Only one receiver may be 100. May not be supported by all partners.',
+							},
+							{
+								displayName: 'Custody Apply',
+								name: 'custodyApply',
+								type: 'boolean',
+								default: false,
+								description:
+									'Whether custody rules apply to this receiver (see release date below). May not be supported by all partners (e.g. Vindi).',
+							},
+							{
+								displayName: 'Custody Release (ISO 8601)',
+								name: 'custodyReleaseScheduled',
+								type: 'string',
+								default: '',
+								placeholder: 'e.g. 2026-10-30T07:22:37+00:00',
+								description:
+									'When money is released to this receiver if custody applies (future date, max 365 days from default policy). May not be supported by all partners (e.g. Vindi).',
+							},
+							{
+								displayName: 'Liable (MCC)',
+								name: 'liable',
+								type: 'boolean',
+								default: false,
+								description:
+									'Whether to use secondary seller MCC for credit card compliance. Ignored for PIX. May not be supported by all partners (e.g. Vindi).',
 							},
 							{
 								displayName: 'Reason',
@@ -668,46 +965,13 @@ export class PagBank implements INodeType {
 								name: 'receiverType',
 								type: 'options',
 								options: [
-									{ name: '(unspecified)', value: '' },
+									{ name: 'Unspecified', value: '' },
 									{ name: 'Primary', value: 'PRIMARY' },
 									{ name: 'Secondary', value: 'SECONDARY' },
 								],
 								default: '',
-								description: 'Optional. Primary vs secondary seller role',
-							},
-							{
-								displayName: 'Custody Apply',
-								name: 'custodyApply',
-								type: 'boolean',
-								default: false,
 								description:
-									'If true, custody rules apply to this receiver (see release date below)',
-							},
-							{
-								displayName: 'Custody Release (ISO 8601)',
-								name: 'custodyReleaseScheduled',
-								type: 'string',
-								default: '',
-								placeholder: 'e.g. 2026-10-30T07:22:37+00:00',
-								description:
-									'When money is released to this receiver if custody applies (future date, max 365 days from default policy)',
-							},
-							{
-								displayName: 'Chargeback %',
-								name: 'chargebackPercentage',
-								type: 'string',
-								default: '',
-								placeholder: 'e.g. 0 or 100',
-								description:
-									'Optional. 0–100 per receiver (chargeback allocation). Leave empty to omit. Only one receiver may be 100.',
-							},
-							{
-								displayName: 'Liable (MCC)',
-								name: 'liable',
-								type: 'boolean',
-								default: false,
-								description:
-									'Credit card only: use secondary seller MCC for compliance. Ignored for PIX.',
+									'Optional. Primary vs secondary seller role. May not be supported by all partners (e.g. Vindi).',
 							},
 						],
 					},
@@ -734,7 +998,6 @@ export class PagBank implements INodeType {
 				default: ['CREDIT_CARD', 'PIX'],
 				displayOptions: {
 					show: {
-						resource: ['paymentLink'],
 						operation: ['createPaymentLink'],
 					},
 				},
@@ -747,7 +1010,6 @@ export class PagBank implements INodeType {
 				default: {},
 				displayOptions: {
 					show: {
-						resource: ['order'],
 						operation: ['createCreditCardCharge'],
 					},
 				},
@@ -806,6 +1068,21 @@ export class PagBank implements INodeType {
 				],
 			},
 			{
+				displayName: 'Payment Link ID',
+				name: 'checkoutId',
+				type: 'string',
+				default: '',
+				required: true,
+				placeholder: 'e.g. chk_… or https://checkout.pbintegracoes.com/c/chk_…',
+				description:
+					'Checkout ID returned by Create Payment Link (same Connect Key that created it). You can also paste the checkout page URL.',
+				displayOptions: {
+					show: {
+						operation: ['getPaymentLink'],
+					},
+				},
+			},
+			{
 				displayName: 'Order ID',
 				name: 'orderId',
 				type: 'string',
@@ -815,7 +1092,6 @@ export class PagBank implements INodeType {
 				description: 'Order ID to query (same Connect Key that created it)',
 				displayOptions: {
 					show: {
-						resource: ['order'],
 						operation: ['getOrderStatus'],
 					},
 				},
@@ -826,29 +1102,36 @@ export class PagBank implements INodeType {
 				type: 'string',
 				default: '',
 				required: true,
-				placeholder: 'e.g. CHAR_…, ORDE_…, pb_ord_…, or numeric charge id',
+				placeholder: 'e.g. CHAR_…, ORDE_…, pb_ord_…, or numeric charge ID',
 				description:
-					'PagBank: charge id (CHAR_…) or order id (ORDE_… — resolved to charge). Vindi: pb_ord_… or partner charge/bill id.',
+					'PagBank: charge ID (CHAR_…) or order ID (ORDE_… — resolved to charge). Vindi: pb_ord_… or partner charge/bill ID.',
 				displayOptions: {
 					show: {
-						resource: ['charge'],
 						operation: ['refundCharge'],
 					},
 				},
 			},
 			{
-				displayName: 'Refund Amount (cents, optional)',
-				name: 'refundAmountCents',
-				type: 'number',
-				default: 0,
-				description:
-					'Leave 0 / empty for full refund. Set a value in cents for partial refund (e.g. 100 = R$ 1,00).',
+				displayName: 'Options',
+				name: 'options',
+				type: 'collection',
+				placeholder: 'Add Option',
+				default: {},
 				displayOptions: {
 					show: {
-						resource: ['charge'],
 						operation: ['refundCharge'],
 					},
 				},
+				options: [
+					{
+						displayName: 'Refund Amount (Cents)',
+						name: 'refundAmountCents',
+						type: 'number',
+						default: 0,
+						description:
+							'Leave 0 / empty for full refund. Set a value in cents for partial refund (e.g. 100 = R$ 1,00).',
+					},
+				],
 			},
 			{
 				displayName: 'Split ID',
@@ -858,10 +1141,9 @@ export class PagBank implements INodeType {
 				required: true,
 				placeholder: 'e.g. SPLI_03FF3600-39BB-4873-B31A-0C9EF5912D59 or paste SPLIT href',
 				description:
-					'Get Split Details: with sandbox Connect key, SPLI_ id uses unauthenticated GET on internal.sandbox; with production key, Connect API (ws.pbintegracoes.com). Optional: paste full internal sandbox SPLIT URL. Release Custody: always Connect API.',
+					'Get Split Details: with sandbox Connect key, SPLI_ ID uses unauthenticated GET on internal.sandbox; with production key, Connect API (ws.pbintegracoes.com). Optional: paste full internal sandbox SPLIT URL. Release Custody: always Connect API.',
 				displayOptions: {
 					show: {
-						resource: ['split'],
 						operation: ['getSplitDetails', 'releaseSplitCustody'],
 					},
 				},
@@ -873,13 +1155,12 @@ export class PagBank implements INodeType {
 				default: {},
 				placeholder: 'Add account',
 				description:
-					'Sellers (PagBank account ids) to release custody for before the scheduled date',
+					'Sellers (PagBank account IDs) to release custody for before the scheduled date',
 				typeOptions: {
 					multipleValues: true,
 				},
 				displayOptions: {
 					show: {
-						resource: ['split'],
 						operation: ['releaseSplitCustody'],
 					},
 				},
@@ -895,7 +1176,7 @@ export class PagBank implements INodeType {
 								default: '',
 								required: true,
 								placeholder: 'e.g. ACCO_F608816F-8C91-4DAF-B3B8-B8FC251EDCE7',
-								description: 'PagBank account id of the receiver',
+								description: 'PagBank account ID of the receiver',
 							},
 						],
 					},
@@ -909,38 +1190,37 @@ export class PagBank implements INodeType {
 				default: {},
 				displayOptions: {
 					show: {
-						resource: ['connectKey', 'order', 'paymentLink', 'split'],
-						operation: [
-							'createPaymentLink',
-							'createPixOrder',
-							'createCreditCardCharge',
-							'getOrderStatus',
-							'validateConnectKey',
-							'getSplitDetails',
-							'releaseSplitCustody',
-						],
+						operation: ['createPaymentLink', 'createPixOrder', 'createCreditCardCharge'],
 					},
 				},
 				options: [
 					{
-						displayName: 'Reference ID',
-						name: 'referenceId',
-						type: 'string',
+						displayName: 'Expiration Date',
+						name: 'expirationDate',
+						displayOptions: {
+							show: { '/operation': ['createPaymentLink'] },
+						},
+						type: 'dateTime',
 						default: '',
-						placeholder: 'e.g. order123',
-						description: 'Unique ID to identify the order in your system',
+						description:
+							'Payment Link only. The link stops accepting payments after this date and its status becomes EXPIRED. Without a time zone offset, the workflow time zone is used. Leave empty for no expiration.',
 					},
 					{
-						displayName: 'Redirect URL',
-						name: 'redirectUrl',
-						type: 'string',
-						default: '',
-						placeholder: 'e.g. https://example.com/success',
-						description: 'URL where the customer will be redirected after payment',
+						displayName: 'Installments',
+						name: 'installments',
+						displayOptions: {
+							show: { '/operation': ['createCreditCardCharge'] },
+						},
+						type: 'number',
+						default: 1,
+						description: 'Number of installments (1 to 12)',
 					},
 					{
 						displayName: 'Notification URL',
 						name: 'notificationUrl',
+						displayOptions: {
+							show: { '/operation': ['createPaymentLink', 'createPixOrder', 'createCreditCardCharge'] },
+						},
 						type: 'string',
 						default: '',
 						placeholder: 'e.g. https://example.com/webhook',
@@ -948,26 +1228,38 @@ export class PagBank implements INodeType {
 							'URL for payment notifications (PagBank Trigger / webhook). URLs over 100 characters automatically use PB Integrações enable_proxy. Vindi always uses the proxy.',
 					},
 					{
-						displayName: 'Installments',
-						name: 'installments',
-						type: 'number',
-						default: 1,
-						description: 'Number of installments (1 to 12)',
+						displayName: 'Redirect URL',
+						name: 'redirectUrl',
+						displayOptions: {
+							show: { '/operation': ['createPaymentLink'] },
+						},
+						type: 'string',
+						default: '',
+						placeholder: 'e.g. https://example.com/success',
+						description: 'URL where the customer will be redirected after payment',
+					},
+					{
+						displayName: 'Reference ID',
+						name: 'referenceId',
+						displayOptions: {
+							show: { '/operation': ['createPaymentLink', 'createPixOrder', 'createCreditCardCharge'] },
+						},
+						type: 'string',
+						default: '',
+						placeholder: 'e.g. order123',
+						description: 'Unique ID to identify the order in your system',
 					},
 					{
 						displayName: 'Statement Descriptor',
 						name: 'softDescriptor',
+						displayOptions: {
+							show: { '/operation': ['createCreditCardCharge'] },
+						},
 						type: 'string',
 						default: '',
 						placeholder: 'e.g. MyCompany',
-						description: 'Name that will appear on customer statement (maximum 13 characters)',
-					},
-					{
-						displayName: 'Simplify',
-						name: 'simplify',
-						type: 'boolean',
-						default: true,
-						description: 'Whether to return a simplified version of the response instead of the raw data',
+						description:
+							'Name that will appear on customer statement (maximum 13 characters). Not supported in some providers.',
 					},
 				],
 			},
@@ -987,9 +1279,7 @@ export class PagBank implements INodeType {
 					: 'https://ws.pbintegracoes.com/pspro/v7/connect/connectInfo';
 
 				try {
-					const helpers = this.helpers;
-					const requestFn = helpers.httpRequest || helpers.request;
-					const response = await requestFn.call(helpers, {
+					const response = await this.helpers.httpRequest({
 						method: 'GET',
 						url,
 						headers: {
@@ -1041,6 +1331,8 @@ export class PagBank implements INodeType {
 				
 				if (operation === 'createPaymentLink') {
 					responseData = await nodeInstance.createPaymentLink.call(this, i);
+				} else if (operation === 'getPaymentLink') {
+					responseData = await nodeInstance.getPaymentLink.call(this, i);
 				} else if (operation === 'createPixOrder') {
 					responseData = await nodeInstance.createPixOrder.call(this, i);
 				} else if (operation === 'createCreditCardCharge') {
@@ -1059,23 +1351,28 @@ export class PagBank implements INodeType {
 					throw new NodeOperationError(this.getNode(), `Unsupported operation: ${operation}`);
 				}
 
+				// The PB `debug` envelope is requested only to explain errors; keep it out of the output.
 				returnData.push({
-					json: responseData,
+					json: stripDebugFromOutput(responseData),
 					pairedItem: { item: i },
 				});
 			} catch (error: any) {
 				if (this.continueOnFail()) {
 					returnData.push({
-						json: { error: error.message },
+						json: formatContinueOnFailJson(error),
 						pairedItem: { item: i },
 					});
-				} else if (error instanceof NodeOperationError || error instanceof NodeApiError) {
-					throw error;
-				} else {
-					throw new NodeOperationError(this.getNode(), error.message || 'Unexpected error', {
-						itemIndex: i,
-					});
+					continue;
 				}
+				throw new NodeOperationError(
+					this.getNode(),
+					error?.message || 'Unexpected error',
+					{
+						itemIndex: i,
+						description:
+							typeof error?.description === 'string' ? error.description : undefined,
+					},
+				);
 			}
 		}
 
@@ -1084,11 +1381,6 @@ export class PagBank implements INodeType {
 
 	private async createPaymentLink(this: IExecuteFunctions, itemIndex: number): Promise<any> {
 		const connectKey = await getConnectKey.call(this);
-		try {
-			assertPagBankOnlyOperation(connectKey, 'Create Payment Link');
-		} catch (e: any) {
-			throw new NodeOperationError(this.getNode(), e.message);
-		}
 
 		const additionalFields = this.getNodeParameter('additionalFields', itemIndex) as any;
 		const referenceId = additionalFields?.referenceId as string;
@@ -1117,7 +1409,7 @@ export class PagBank implements INodeType {
 		const body: any = {
 			reference_id: referenceId || `PEDIDO-${Date.now()}`,
 			items: items.map((item: any, index: number) => ({
-				reference_id: item.reference_id || `ITEM-${index + 1}`,
+				reference_id: item.reference_id || defaultItemReferenceId(connectKey, item, index),
 				name: item.name,
 				quantity: item.quantity,
 				unit_amount: item.unit_amount,
@@ -1140,6 +1432,19 @@ export class PagBank implements INodeType {
 				} catch (e: any) {
 					throw new NodeOperationError(this.getNode(), e.message);
 				}
+			}
+		}
+
+		applyCustomerAddress.call(this, body, itemIndex);
+
+		if (additionalFields?.expirationDate) {
+			try {
+				body.expiration_date = normalizeExpirationDate(
+					additionalFields.expirationDate,
+					this.getTimezone(),
+				);
+			} catch (e: any) {
+				throw new NodeOperationError(this.getNode(), e.message);
 			}
 		}
 
@@ -1222,7 +1527,7 @@ export class PagBank implements INodeType {
 				tax_id: taxId,
 			},
 			items: items.map((item: any, index: number) => ({
-				reference_id: item.reference_id || `ITEM-${index + 1}`,
+				reference_id: item.reference_id || defaultItemReferenceId(connectKey, item, index),
 				name: item.name,
 				quantity: item.quantity,
 				unit_amount: item.unit_amount,
@@ -1241,6 +1546,8 @@ export class PagBank implements INodeType {
 			body.qr_codes[0].splits = splitsPayload;
 		}
 
+		applyCustomerAddress.call(this, body, itemIndex);
+
 		// Add reference_id only if provided
 		if (referenceId && referenceId.trim()) {
 			body.reference_id = referenceId.trim();
@@ -1250,6 +1557,29 @@ export class PagBank implements INodeType {
 
 		const response = await pagBankConnectRequest.call(this, 'POST', 'orders', body);
 		return response;
+	}
+
+	/** GET /v1/checkouts/{chk_…} — merchant view of a PB hosted checkout (Vindi keys). */
+	private async getPaymentLink(this: IExecuteFunctions, itemIndex: number): Promise<any> {
+		const connectKey = await getConnectKey.call(this);
+		if (!isVindiKey(connectKey)) {
+			throw new NodeOperationError(
+				this.getNode(),
+				'Get Payment Link is only available for Vindi Connect Keys (CONVD…).',
+			);
+		}
+
+		const raw = ((this.getNodeParameter('checkoutId', itemIndex) as string) || '').trim();
+		const match = raw.match(/chk_[A-Za-z0-9]+/);
+		if (!match) {
+			throw new NodeOperationError(
+				this.getNode(),
+				'Payment Link ID must look like chk_… (or paste the checkout page URL).',
+				{ itemIndex },
+			);
+		}
+
+		return await pagBankConnectRequest.call(this, 'GET', 'checkout', undefined, undefined, match[0]);
 	}
 
 	private async getOrderStatus(this: IExecuteFunctions, itemIndex: number): Promise<any> {
@@ -1279,7 +1609,10 @@ export class PagBank implements INodeType {
 		}
 		// else assume CHAR_… or other charge id
 
-		const amountCents = Number(this.getNodeParameter('refundAmountCents', itemIndex) as number) || 0;
+		const refundOptions = this.getNodeParameter('options', itemIndex, {}) as {
+			refundAmountCents?: number;
+		};
+		const amountCents = Number(refundOptions.refundAmountCents) || 0;
 		const body =
 			amountCents > 0
 				? {
@@ -1485,7 +1818,7 @@ export class PagBank implements INodeType {
 				tax_id: taxId,
 			},
 			items: items.map((item: any, index: number) => ({
-				reference_id: item.reference_id || `ITEM-${index + 1}`,
+				reference_id: item.reference_id || defaultItemReferenceId(connectKey, item, index),
 				name: item.name,
 				quantity: item.quantity,
 				unit_amount: item.unit_amount,
@@ -1497,9 +1830,12 @@ export class PagBank implements INodeType {
 			body.reference_id = referenceId.trim();
 		}
 
+		applyCustomerAddress.call(this, body, itemIndex);
+
 		applyNotificationUrl(body, notificationUrl, connectKey);
 
 		const response = await pagBankConnectRequest.call(this, 'POST', 'orders', body);
+		assertCreditCardNotDeclined.call(this, response);
 		return response;
 	}
 
