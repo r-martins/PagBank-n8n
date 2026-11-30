@@ -537,8 +537,8 @@ export async function pagBankConnectRequest(
 		options.qs = qs;
 	}
 
-	// Only the transport call is inside try/catch. API-level failures (HTTP >= 400) are handled
-	// after it, so we never need to re-throw a caught error.
+	// PB-1113: only the transport call is inside try/catch. API-level failures (HTTP >= 400) are
+	// handled after it, so we never need to re-throw a caught error (n8n review: require-node-api-error).
 	let full: any;
 	try {
 		full = await this.helpers.httpRequestWithAuthentication.call(
@@ -680,6 +680,7 @@ export function scrubSecretsFromString(text: string, secrets: string[] = []): st
 }
 
 /**
+ * PB-1113 (n8n review: debug payload echoed into errors/output).
  * Deep copy of `value` that is safe to put in error descriptions and Continue On Fail output
  * (it may carry the PB API `debug` / `upstream.request` envelope). The API already redacts known
  * keys; this is a second layer so the node never depends on that alone.

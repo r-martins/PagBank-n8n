@@ -116,6 +116,11 @@ Required for most operations, except payment link creation.
 - **40002 - Invalid phone
 - **UNAUTHORIZED - Invalid Connect Key
 
+### Error details and sensitive data
+Failed requests include the PB Integrações error (`message`, `partner`, `upstream` and, when present, the partner request that was rejected). With **Continue On Fail** the same details are returned in the item JSON (`ok: false`, `details`, …).
+
+The node removes credentials and card data from those details before showing them: your Connect Key, `Bearer`/`Basic` values, tokens, passwords, card numbers, CVV and `encrypted` card data appear as `[redacted]`. Customer data you sent (name, e-mail, CPF/CNPJ, address) is **not** removed, so avoid sharing raw error output publicly. The PB `debug` information is only used for errors and is not returned when a request succeeds.
+
 ### Validations
 - CPF/CNPJ are automatically validated
 - Phones are formatted
