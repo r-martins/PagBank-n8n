@@ -192,7 +192,7 @@ function extractPbV1UpstreamError(responseBody: any): { message: string; descrip
 		descParts.push(upstreamDetail);
 	}
 	if (upstream?.body && typeof upstream.body === 'object') {
-		const compact = JSON.stringify(upstream.body);
+		const compact = JSON.stringify(sanitizeDebugData(upstream.body));
 		if (compact && compact !== '{}') {
 			descParts.push(compact.length > 220 ? `${compact.slice(0, 220)}…` : compact);
 		}
@@ -219,15 +219,19 @@ function extractPbV1UpstreamError(responseBody: any): { message: string; descrip
 		if (reqMethod || reqPath) {
 			descParts.push(`request: ${[reqMethod, reqPath].filter(Boolean).join(' ')}`);
 		}
+		let compactReq: string | undefined;
 		try {
-			const compactReq = JSON.stringify(reqBody ?? upstreamRequest);
-			if (compactReq && compactReq !== '{}' && compactReq !== 'null') {
-				descParts.push(
-					`request.body: ${compactReq.length > 280 ? `${compactReq.slice(0, 280)}…` : compactReq}`,
-				);
-			}
+			compactReq = JSON.stringify(sanitizeDebugData(reqBody ?? upstreamRequest));
 		} catch {
-			/* ignore */
+			// The request echo is optional context. If it cannot be serialized (e.g. circular
+			// data) we say so explicitly instead of dropping it silently; the error message and
+			// code below are unaffected.
+			descParts.push('request.body: [unserializable]');
+		}
+		if (compactReq && compactReq !== '{}' && compactReq !== 'null') {
+			descParts.push(
+				`request.body: ${compactReq.length > 280 ? `${compactReq.slice(0, 280)}…` : compactReq}`,
+			);
 		}
 	}
 	descParts.push(`code: ${code}`);
@@ -404,7 +408,7 @@ function extractPagBankErrorMessage(
 	) {
 		errorMessage = responseBody.error;
 	} else if (responseBody && typeof responseBody === 'object') {
-		const compact = JSON.stringify(responseBody);
+		const compact = JSON.stringify(sanitizeDebugData(responseBody));
 		if (compact && compact !== '{}') {
 			errorMessage = compact.length > 280 ? `${compact.slice(0, 280)}…` : compact;
 			errorDescription = 'Partner API rejected the request. See message for response details.';
@@ -502,7 +506,7 @@ export async function pagBankConnectRequest(
 	qs?: any,
 	id?: string,
 ): Promise<any> {
-	const { url } = await pagBankResolveConnectRequestUrl.call(this, endpoint, id);
+	const { url, connectKey } = await pagBankResolveConnectRequestUrl.call(this, endpoint, id);
 
 	const options: any = {
 		method,
@@ -533,60 +537,62 @@ export async function pagBankConnectRequest(
 		options.qs = qs;
 	}
 
+	// Only the transport call is inside try/catch. API-level failures (HTTP >= 400) are handled
+	// after it, so we never need to re-throw a caught error.
+	let full: any;
 	try {
-		const full = await this.helpers.httpRequestWithAuthentication.call(
+		full = await this.helpers.httpRequestWithAuthentication.call(
 			this,
 			'pagBankConnectApi',
 			options,
 		);
+	} catch (error: any) {
+		// Network / TLS / timeout failures (HTTP status errors are ignored above).
+		const { message: errorMessage, description: errorDescription } =
+			extractPagBankErrorMessage(error, url);
 
-		const statusCode = Number(full?.statusCode ?? full?.status ?? 0);
-		const responseBody = full?.body !== undefined ? full.body : full;
+		throw buildPagBankNodeError(
+			this.getNode(),
+			errorMessage,
+			errorDescription,
+			{
+				httpStatus: httpStatusOf(error),
+				url,
+				apiError: pickResponseBody(error),
+			},
+			[connectKey],
+		);
+	}
 
-		if (statusCode >= 400) {
-			const { message: errorMessage, description: errorDescription } =
-				extractPagBankErrorMessage(
-					{
-						statusCode,
-						message: `Request failed with status code ${statusCode}`,
-						error: responseBody,
-						response: { status: statusCode, data: responseBody, body: responseBody },
-					},
-					url,
-				);
+	const statusCode = Number(full?.statusCode ?? full?.status ?? 0);
+	const responseBody = full?.body !== undefined ? full.body : full;
 
-			throw buildPagBankNodeError(this.getNode(), errorMessage, errorDescription, {
+	if (statusCode >= 400) {
+		const { message: errorMessage, description: errorDescription } =
+			extractPagBankErrorMessage(
+				{
+					statusCode,
+					message: `Request failed with status code ${statusCode}`,
+					error: responseBody,
+					response: { status: statusCode, data: responseBody, body: responseBody },
+				},
+				url,
+			);
+
+		throw buildPagBankNodeError(
+			this.getNode(),
+			errorMessage,
+			errorDescription,
+			{
 				httpStatus: statusCode,
 				url,
 				apiError: responseBody,
-			});
-		}
-
-		return responseBody;
-	} catch (error: any) {
-		if (error instanceof NodeOperationError && (error as PagBankNodeError).pagBankError) {
-			throw error;
-		}
-
-		const { message: errorMessage, description: errorDescription } =
-			error instanceof NodeOperationError
-				? {
-						message: error.message,
-						description:
-							typeof error.description === 'string' ? error.description : undefined,
-					}
-				: extractPagBankErrorMessage(error, url);
-
-		const apiError =
-			(error as PagBankNodeError)?.pagBankError?.apiError ??
-			pickResponseBody(error);
-
-		throw buildPagBankNodeError(this.getNode(), errorMessage, errorDescription, {
-			httpStatus: httpStatusOf(error),
-			url,
-			apiError,
-		});
+			},
+			[connectKey],
+		);
 	}
+
+	return responseBody;
 }
 
 /** Extra payload attached to NodeOperationError for Continue On Fail. */
@@ -600,17 +606,133 @@ export type PagBankNodeError = NodeOperationError & {
 	pagBankError?: PagBankErrorPayload;
 };
 
+const REDACTED = '[redacted]';
+
+/** Keys whose value is never shown (case-insensitive, matched on the key name only). */
+const SENSITIVE_KEY_NAMES = new Set([
+	'authorization',
+	'proxy-authorization',
+	'password',
+	'passwd',
+	'secret',
+	'client_secret',
+	'token',
+	'access_token',
+	'refresh_token',
+	'id_token',
+	'gateway_token',
+	'private_api_key',
+	'public_api_key',
+	'api_key',
+	'apikey',
+	'connect_key',
+	'connectkey',
+	'card_number',
+	'cardnumber',
+	'card_cvv',
+	'cvv',
+	'cvc',
+	'security_code',
+	'encrypted',
+	'encrypted_card',
+	'pan',
+]);
+
+/** `number` / `exp_*` are only card data inside a card-like object (street `number` must stay). */
+const CARD_PARENT_KEYS = new Set(['card', 'credit_card', 'payment_profile', 'payment_method']);
+const CARD_CHILD_KEYS = new Set(['number', 'exp_month', 'exp_year', 'expiration']);
+
+function passesLuhn(digits: string): boolean {
+	let sum = 0;
+	let alt = false;
+	for (let i = digits.length - 1; i >= 0; i--) {
+		let n = digits.charCodeAt(i) - 48;
+		if (alt) {
+			n *= 2;
+			if (n > 9) n -= 9;
+		}
+		sum += n;
+		alt = !alt;
+	}
+	return sum % 10 === 0;
+}
+
+/**
+ * Removes anything that looks like a credential or card data from a string:
+ * the literal Connect Key (and any extra secrets), Connect Key shaped values (CON…/CONVD…),
+ * Bearer/Basic authorization values and 13–19 digit numbers that pass the Luhn check (card PANs).
+ */
+export function scrubSecretsFromString(text: string, secrets: string[] = []): string {
+	let out = text;
+	for (const secret of secrets) {
+		if (secret && secret.length >= 8) {
+			out = out.split(secret).join(REDACTED);
+		}
+	}
+	out = out
+		.replace(/\bCON[A-Z0-9]{24,}\b/g, REDACTED)
+		.replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}/gi, `$1 ${REDACTED}`)
+		// 13–19 digits, optionally grouped with spaces/dashes ("4111 1111 1111 1111"), Luhn-valid.
+		.replace(/\b\d(?:[ -]?\d){12,18}\b/g, (m) =>
+			passesLuhn(m.replace(/[ -]/g, '')) ? REDACTED : m,
+		);
+	return out;
+}
+
+/**
+ * Deep copy of `value` that is safe to put in error descriptions and Continue On Fail output
+ * (it may carry the PB API `debug` / `upstream.request` envelope). The API already redacts known
+ * keys; this is a second layer so the node never depends on that alone.
+ */
+export function sanitizeDebugData(value: any, secrets: string[] = [], parentKey = '', depth = 0): any {
+	if (value == null) return value;
+	if (typeof value === 'string') return scrubSecretsFromString(value, secrets);
+	if (typeof value !== 'object') return value;
+	if (depth > 12) return REDACTED;
+	if (Array.isArray(value)) {
+		return value.map((v) => sanitizeDebugData(v, secrets, parentKey, depth + 1));
+	}
+	const out: Record<string, any> = {};
+	for (const [key, v] of Object.entries(value)) {
+		const lower = key.toLowerCase();
+		if (
+			SENSITIVE_KEY_NAMES.has(lower) ||
+			(CARD_PARENT_KEYS.has(parentKey.toLowerCase()) && CARD_CHILD_KEYS.has(lower))
+		) {
+			out[key] = REDACTED;
+		} else {
+			out[key] = sanitizeDebugData(v, secrets, key, depth + 1);
+		}
+	}
+	return out;
+}
+
+/** Output item without the PB `debug` envelope (it is only used to explain errors). */
+export function stripDebugFromOutput(data: any): any {
+	if (data && typeof data === 'object' && !Array.isArray(data) && 'debug' in data) {
+		const copy = { ...data };
+		delete copy.debug;
+		return copy;
+	}
+	return data;
+}
+
 export function buildPagBankNodeError(
 	node: any,
 	message: string,
 	description: string | undefined,
 	payload?: PagBankErrorPayload,
+	secrets: string[] = [],
 ): PagBankNodeError {
-	const err = new NodeOperationError(node, message, {
-		description,
+	const err = new NodeOperationError(node, scrubSecretsFromString(message, secrets), {
+		description:
+			typeof description === 'string' ? scrubSecretsFromString(description, secrets) : undefined,
 	}) as PagBankNodeError;
 	if (payload) {
-		err.pagBankError = payload;
+		err.pagBankError = {
+			...payload,
+			apiError: sanitizeDebugData(payload.apiError, secrets),
+		};
 	}
 	return err;
 }
@@ -653,7 +775,9 @@ export function formatContinueOnFailJson(error: any): Record<string, any> {
 		out.details = apiError;
 	}
 
-	return out;
+	// Last line of defense: nothing credential- or card-like leaves the node, even from errors
+	// that were not built through buildPagBankNodeError.
+	return sanitizeDebugData(out);
 }
 
 /** Normalize n8n fixedCollection "Order Items" across UI shapes. */

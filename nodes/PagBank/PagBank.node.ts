@@ -22,6 +22,8 @@ import {
 	buildCustomerAddressPayload,
 	defaultItemReferenceId,
 	normalizeExpirationDate,
+	sanitizeDebugData,
+	stripDebugFromOutput,
 } from './PagBankUtils';
 import {
 	assertNoSplitForVindi,
@@ -329,15 +331,18 @@ function assertCreditCardNotDeclined(this: IExecuteFunctions, response: any): vo
 
 	const debugUpstream = response?.debug?.upstream;
 	if (debugUpstream && typeof debugUpstream === 'object') {
+		let compact: string | undefined;
 		try {
-			const compact = JSON.stringify(debugUpstream);
-			if (compact && compact !== '{}') {
-				descParts.push(
-					`debug.upstream: ${compact.length > 280 ? `${compact.slice(0, 280)}…` : compact}`,
-				);
-			}
+			compact = JSON.stringify(sanitizeDebugData(debugUpstream));
 		} catch {
-			/* ignore */
+			// The debug echo is optional context. If it cannot be serialized we say so explicitly
+			// instead of dropping it silently; the decline message and codes above are unaffected.
+			descParts.push('debug.upstream: [unserializable]');
+		}
+		if (compact && compact !== '{}') {
+			descParts.push(
+				`debug.upstream: ${compact.length > 280 ? `${compact.slice(0, 280)}…` : compact}`,
+			);
 		}
 	}
 
@@ -1346,8 +1351,9 @@ export class PagBank implements INodeType {
 					throw new NodeOperationError(this.getNode(), `Unsupported operation: ${operation}`);
 				}
 
+				// The PB `debug` envelope is requested only to explain errors; keep it out of the output.
 				returnData.push({
-					json: responseData,
+					json: stripDebugFromOutput(responseData),
 					pairedItem: { item: i },
 				});
 			} catch (error: any) {
